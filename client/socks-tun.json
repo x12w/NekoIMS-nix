@@ -1,0 +1,6 @@
+{
+  "log":{"level":"warn"},
+  "inbounds":[{"type":"tun","tag":"ims","interface_name":"nekoims-proxy","address":["172.28.114.1/30","fd42:6e65:6b6f::1/126"],"mtu":1500,"auto_route":false,"stack":"gvisor"}],
+  "outbounds":[{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":12080,"version":"5"}],
+  "route":{"final":"proxy"}
+}

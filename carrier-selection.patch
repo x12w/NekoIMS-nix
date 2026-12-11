@@ -1,0 +1,137 @@
+--- a/tools/mkconfig.py
++++ b/tools/mkconfig.py
+@@ -34,6 +34,7 @@
+ import glob
+ import http.client
+ import importlib.util
++import ipaddress
+ import json
+ import os
+ import re
+@@ -162,6 +163,53 @@
+     return digits
+ 
+ 
++def smsp_number(record: bytes) -> str | None:
++    """International service centre from EF.SMSP (TS 31.102 4.2.27)."""
++    tail = record[-28:]
++    if len(tail) != 28 or tail[0] & 0x02:
++        return None
++    sca = tail[13:25]
++    length = sca[0]  # octets following the length byte, including TON/NPI
++    if not 2 <= length <= 11 or sca[1] != 0x91:
++        return None
++    digits = "".join(f"{b & 15:x}{b >> 4:x}" for b in sca[2:1 + length])
++    if digits.endswith("f"):
++        digits = digits[:-1]
++    return "+" + digits if re.fullmatch(r"[1-9][0-9]{1,14}", digits) else None
++
++
++def home_epdgs(data: bytes | None) -> list[str]:
++    """Home ePDG Identifier TLVs in EF.ePDGId (TS 31.102 4.2.103)."""
++    hosts = []
++    data = data or b""
++    while len(data) >= 2 and data[0] != 0xff:
++        tag, size = data[:2]
++        data = data[2:]
++        if size > len(data):
++            break
++        value, data = data[:size], data[size:]
++        if tag != 0x80 or not value:
++            continue
++        kind, address = value[0], value[1:]
++        if kind == 0:
++            try:
++                host = address.decode("utf-8").encode("idna").decode("ascii")
++            except UnicodeError:
++                continue
++            if not re.fullmatch(r"(?=.{1,253}$)(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+\.?", host):
++                continue
++        elif kind in (1, 2):
++            width = 4 if kind == 1 else 16
++            if len(address) not in (width, width + 1):
++                continue
++            host = str(ipaddress.ip_address(address[-width:]))
++        else:
++            continue
++        if host not in hosts:
++            hosts.append(host)
++    return hosts
++
++
+ class PcscSim:
+     """Read-only EF access on one PC/SC card, reusing simcard-server's
+     Usim for the reader, APDU and application-select plumbing."""
+@@ -265,6 +313,15 @@
+                 if digits:
+                     intl = (tail[1] >> 4) & 0x07 == 1
+                     ident["numbers"].append(("+" if intl else "") + digits)
++            # Failure of an optional file must not interrupt subsequent ISIM reads.
++            with contextlib.suppress(Exception):
++                ident["epdgs"] = home_epdgs(sim.read_binary(0x6FF3))
++            with contextlib.suppress(Exception):
++                for rec in sim.read_records(0x6F42):
++                    smsc = smsp_number(rec)
++                    if smsc:
++                        ident["smsc"] = smsc
++                        break
+             if sim.select_app(ISIM_AID_PREFIX, "ISIM"):
+                 ident["impi"] = isim_strings(sim.read_binary(0x6F02))
+                 ident["home_domain"] = isim_strings(sim.read_binary(0x6F03))
+@@ -475,7 +532,25 @@
+     return False
+ 
+ 
+-def main():
++def select_carrier(ident, bundles_dir):
++    imsi = ident["imsi"]
++    mcc = imsi[:3]
++    mnc = ident["mnc"]
++    bundle, source = find_bundle(imsi, bundles_dir)
++    standard = bundle is None
++    mccmnc = str((bundle or {}).get("mccmnc", ""))
++    if not mnc and mccmnc.startswith(mcc) and imsi.startswith(mccmnc):
++        mnc = mccmnc[3:]
++    if standard:
++        bundle, mnc = standard_carrier(imsi, mnc)
++        source = "standard carrier mode"
++        # The ISIM's home domain is what a handset would use.
++        if ident.get("home_domain"):
++            bundle["domain"] = ident["home_domain"]
++    return bundle, mnc, standard, source
++
++
++def main(argv=None, *, carrier_selector=select_carrier):
+     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+     ap.add_argument("--sim", choices=("auto", "pcsc", "mm", "server"),
+                     default="auto",
+@@ -506,7 +581,7 @@
+     ap.add_argument("--dialer-args", default=None, metavar="PATH",
+                     help="also write strongswan-dialer arguments (ePDG, MNC "
+                          "length) here, one per line")
+-    args = ap.parse_args()
++    args = ap.parse_args(argv)
+ 
+     if args.output and os.path.exists(args.output) and not args.force:
+         sys.exit(f"{args.output} exists; pass --force to overwrite it")
+@@ -528,19 +603,7 @@
+ 
+     imsi = ident["imsi"]
+     mcc = imsi[:3]
+-    mnc = ident["mnc"]
+-
+-    bundle, source = find_bundle(imsi, args.bundles_dir)
+-    standard = bundle is None
+-    mccmnc = str((bundle or {}).get("mccmnc", ""))
+-    if not mnc and mccmnc.startswith(mcc) and imsi.startswith(mccmnc):
+-        mnc = mccmnc[3:]
+-    if standard:
+-        bundle, mnc = standard_carrier(imsi, mnc)
+-        source = "standard carrier mode"
+-        # The ISIM's home domain is what a handset would use.
+-        if ident.get("home_domain"):
+-            bundle["domain"] = ident["home_domain"]
++    bundle, mnc, standard, source = carrier_selector(ident, args.bundles_dir)
+     domain = bundle["domain"]
+ 
+     msisdn = args.msisdn and e164(args.msisdn, mcc)

@@ -1,0 +1,40 @@
+#!@bash@/bin/bash
+set -eu
+umask 077
+export PATH="@cliPath@"
+cd "${XDG_RUNTIME_DIR:?}/nekoims"
+units=(nekoims-line.service nekoims-sms.service nekoims-tunnel.service)
+stop_units() {
+    systemctl --user stop "${units[@]}" 2>/dev/null || true
+}
+stop_units
+for unit in "${units[@]}"; do
+    if systemctl --user is-active --quiet "$unit"; then exit 1; fi
+done
+stamp=$(date +%s)
+test ! -f ims.log || mv ims.log "ims.$stamp.log"
+test ! -f tunnel/ike.log || mv tunnel/ike.log "tunnel/ike.$stamp.log"
+rm -f tunnel/simcard.sock tunnel/charon.vici tunnel/pcscf tunnel/epdg.json sms.sock ns-pid
+start=(systemd-run --user --quiet --collect --property=UMask=0077
+       "--setenv=XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+       "--setenv=XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}")
+trap stop_units EXIT
+"${start[@]}" --unit=nekoims-tunnel @appDir@/start-tunnel
+for _ in $(seq 1 160); do
+    test ! -s tunnel/pcscf || break
+    systemctl --user is-active --quiet nekoims-tunnel.service || exit 1
+    sleep 0.2
+done
+test -s tunnel/pcscf
+group=$(systemctl --user show nekoims-tunnel.service -p ControlGroup --value)
+while read -r pid; do
+    if [[ $(cat "/proc/$pid/comm" 2>/dev/null) = charon ]]; then
+        printf '%s\n' "$pid" > ns-pid
+        break
+    fi
+done < "/sys/fs/cgroup$group/cgroup.procs"
+read -r pid < ns-pid
+"${start[@]}" --unit=nekoims-sms @nsenter@ --target "$pid" --user --net \
+  --preserve-credentials -- @python@ @appDir@/sms-service.py
+"${start[@]}" --unit=nekoims-line @appDir@/run-ims
+trap - EXIT

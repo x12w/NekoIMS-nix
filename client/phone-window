@@ -1,0 +1,52 @@
+#!@python@
+import os
+import subprocess
+from paths import state
+from phone_numbers import home_region, number
+
+zenity = "@zenity@/bin/zenity"
+fifo = state / "commands"
+prompt = "输入要拨打的号码。来电时点「接听」。"
+while True:
+    box = subprocess.run(
+        [
+            zenity,
+            "--entry",
+            "--title=NekoIMS Wi-Fi 通话",
+            "--text=" + prompt,
+            "--width=500",
+            "--ok-label=拨号",
+            "--cancel-label=关闭",
+            "--extra-button=接听",
+            "--extra-button=挂断",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    val = box.stdout.strip()
+    if val in ("接听", "挂断"):
+        cmd = "/accept" if val == "接听" else "/hangup"
+    elif box.returncode:
+        break
+    else:
+        n = number(val, home_region())
+        if not n:
+            prompt = "请输入带 + 和国家代码的号码，或运营商短号。"
+            continue
+        cmd = "/dial " + n
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, (cmd + "\n").encode("ascii"))
+        finally:
+            os.close(fd)
+    except OSError:
+        subprocess.run(
+            [
+                zenity,
+                "--error",
+                "--title=NekoIMS Wi-Fi 通话",
+                "--text=请先打开 NekoIMS 短信并完成运营商注册。",
+            ]
+        )
+        break

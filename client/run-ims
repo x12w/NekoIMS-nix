@@ -1,0 +1,16 @@
+#!@bash@/bin/bash
+set -eu
+umask 077
+export PATH="@cliPath@"
+state="${XDG_RUNTIME_DIR:?}/nekoims"
+cd "$state"
+read -r pid < ns-pid
+test -S tunnel/simcard.sock && test -s tunnel/pcscf
+test "$(cat "/proc/$pid/comm")" = charon
+export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+export ALSA_CONFIG_PATH="@appDir@/asound.conf" ALSA_PLUGIN_DIR="@pipewire@/lib/alsa-lib"
+@python@ @appDir@/prepare-line.py
+exec 9<>commands
+exec nsenter --target "$pid" --user --net --preserve-credentials -- \
+  unshare --pid --fork --kill-child=SIGTERM --mount-proc -- \
+  @nekoims@/bin/nekoims -c "$state/ims.json" <&9 >>ims.log 2>&1

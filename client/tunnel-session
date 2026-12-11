@@ -1,0 +1,42 @@
+#!@bash@/bin/bash
+set -eu
+umask 077
+export PATH="@cliPath@"
+cd /run/nekoims
+# This is pasta's private network namespace. Only the ePDG has an outbound route.
+gateway=$1
+plmn=$2
+reader=$3
+ip -4 route flush default
+ip -6 route flush default
+@python@ @appDir@/relay-address.py >adapter.log 2>&1 &
+adapter=$!
+@singBox@/bin/sing-box run -c @appDir@/socks-tun.json >transport.log 2>&1 &
+transport=$!
+card=""
+trap 'kill "$adapter" "$transport" ${card:+"$card"} 2>/dev/null || true' EXIT
+for _ in $(seq 1 60); do
+    if ip link show dev nekoims-proxy >/dev/null 2>&1; then break; fi
+    kill -0 "$transport" "$adapter" || exit 1
+    sleep 0.05
+done
+if [[ "$gateway" == *:* ]]; then
+    family=6
+    ip -6 route replace "$gateway/128" dev nekoims-proxy src fd42:6e65:6b6f::1
+else
+    family=4
+    ip -4 route replace "$gateway/32" dev nekoims-proxy src 172.28.114.1
+fi
+@cardPython@/bin/python3 @nekoims@/share/nekoims/simcard-server/server.py \
+  --reader "$reader" --unix /run/nekoims/simcard.sock >card.log 2>&1 &
+card=$!
+for _ in $(seq 1 100); do
+    [[ ! -S simcard.sock ]] || break
+    kill -0 "$card" || exit 1
+    sleep 0.1
+done
+test -S simcard.sock
+@cardPython@/bin/python3 @appDir@/dialer.py --simcard unix:/run/nekoims/simcard.sock \
+  --bundles "/run/nekoims/carriers/$plmn" --mnc-len "$((${#plmn} - 3))" \
+  --epdg "$gateway" --epdg-family "$family" --netns "" --retry 0 \
+  --charon @strongSwan@/libexec/ipsec/charon >ike.log 2>&1

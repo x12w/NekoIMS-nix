@@ -1,0 +1,25 @@
+#!@bash@/bin/bash
+set -eu
+umask 077
+export PATH="@cliPath@"
+state="${XDG_RUNTIME_DIR:?}/nekoims"
+read -r gateway < "$state/gateway"
+read -r iface < "$state/iface"
+read -r proxy_port < "$state/proxy.port"
+read -r pcsc < "$state/pcsc.socket"
+read -r plmn < "$state/plmn"
+read -r reader < "$state/reader"
+test -S "$pcsc"
+
+exec @passt@/bin/pasta -q -4 -i "$iface" -a 10.220.74.2/24 -g 10.220.74.1 \
+  --map-host-loopback 10.220.74.1 -t none -u none -T none -U none --config-net -- \
+  @bubblewrap@/bin/bwrap --die-with-parent \
+  --ro-bind /nix/store /nix/store --ro-bind /bin/sh /bin/sh --dev /dev \
+  --dev-bind /dev/net/tun /dev/net/tun --proc /proc --tmpfs /tmp \
+  --dir /run --dir /var --symlink ../run /var/run \
+  --ro-bind @caBundle@ /etc/ssl/certs/ca-certificates.crt \
+  --bind "$state/tunnel" /run/nekoims --ro-bind "$pcsc" /reader/pcscd.comm \
+  --setenv PCSCLITE_CSOCK_NAME /reader/pcscd.comm \
+  --setenv PYTHONPATH @strongSwan@/lib/python --setenv PYTHONDONTWRITEBYTECODE 1 \
+  --setenv NEKOIMS_SOCKS_PORT "$proxy_port" --setenv HOME /tmp \
+  -- @appDir@/tunnel-session "$gateway" "$plmn" "$reader"

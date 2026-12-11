@@ -1,0 +1,33 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -144,7 +144,11 @@
+ # configure; there they're compiled in tree from the same pinned tarballs.
+ #
+ 
+-if(WIN32)
++option(NEKOIMS_SYSTEM_AUDIO "Use installed ALSA and AMR libraries" OFF)
++if(NEKOIMS_SYSTEM_AUDIO)
++  # Baresip finds the installed codec libraries in its FindAMR module.
++  find_package(ALSA REQUIRED)
++elseif(WIN32)
+ 
+ FetchContent_Declare(opencore_amr
+   URL https://downloads.sourceforge.net/project/opencore-amr/opencore-amr/opencore-amr-${OPENCORE_AMR_VERSION}.tar.gz
+@@ -226,7 +230,7 @@
+ # hardware device such as plughw:0,0.
+ #
+ 
+-if(NOT WIN32 AND NOT APPLE)
++if(NOT WIN32 AND NOT APPLE AND NOT NEKOIMS_SYSTEM_AUDIO)
+ 
+ set(ALSA_PREFIX "${CMAKE_BINARY_DIR}/_deps/alsa-install")
+ 
+@@ -361,7 +365,7 @@
+ )
+ FetchContent_MakeAvailable(baresip)
+ 
+-if(NOT WIN32)
++if(NOT WIN32 AND NOT NEKOIMS_SYSTEM_AUDIO)
+   # TODO: figure out how to use native core audio amr codec on macos
+   # (opencore works fine but it just feels wrong when its in core audio)
+   add_dependencies(amr opencore_amr_ext vo_amrwbenc_ext)

@@ -1,0 +1,300 @@
+#!@python@
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+from paths import data_dir, runtime_dir, state
+
+pkg = Path(__file__).resolve().parent
+zenity = "@zenity@/bin/zenity"
+cardpy = "@cardPython@/bin/python3"
+os.environ["PATH"] = "@cliPath@"
+os.environ.setdefault("XDG_RUNTIME_DIR", str(runtime_dir))
+os.umask(0o077)
+
+
+class SetupError(Exception):
+    pass
+
+
+def checked(args, **kw):
+    return subprocess.run(args, check=True, **kw)
+
+
+def registered():
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(0.8)
+            sock.connect(str(state / "sms.sock"))
+            sock.sendall(b'{"action":"status"}\n')
+            return json.loads(sock.makefile("rb").readline()).get("registered", False)
+    except (ValueError, OSError):
+        return False
+
+
+def open_window(phone):
+    if phone:
+        subprocess.run([str(pkg / "phone-window")], check=True)
+        return
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(0.3)
+            sock.connect(str(state / "sms-window.sock"))
+            return
+    except OSError:
+        pass
+    unit = "nekoims-sms-window.service"
+    if subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit]).returncode:
+        result = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--collect",
+                "--quiet",
+                "--unit=nekoims-sms-window",
+                "--property=UMask=0077",
+                f"--setenv=XDG_RUNTIME_DIR={runtime_dir}",
+                f"--setenv=XDG_DATA_HOME={data_dir.parent}",
+                str(pkg / "sms-window"),
+            ]
+        )
+        if (
+            result.returncode
+            and subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", unit]
+            ).returncode
+        ):
+            raise SetupError("无法打开 NekoIMS 短信窗口。")
+
+
+def socks_port():
+    override = os.environ.get("NEKOIMS_SOCKS_PORT")
+    configured = (
+        subprocess.run(
+            [
+                "kreadconfig6",
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "socksProxy",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        .stdout.strip()
+        .split()
+    )
+    ports = [2080]
+    if configured:
+        try:
+            u = urlsplit(configured[0])
+            p = u.port or (int(configured[1]) if len(configured) == 2 else None)
+            if u.hostname in ("127.0.0.1", "localhost", "::1") and p and 0 < p < 65536:
+                ports.insert(0, p)
+        except ValueError:
+            pass
+    if override is not None:
+        if (
+            not override.isascii()
+            or not override.isdigit()
+            or not 1 <= int(override) <= 65535
+        ):
+            raise SetupError(
+                "NEKOIMS_SOCKS_PORT 需要填写 1 到 65535 之间的本地 SOCKS5 端口。"
+            )
+        ports = [int(override)]
+    for port in dict.fromkeys(ports):
+        try:
+            with socket.create_connection(("127.0.0.1", port), 1) as s:
+                f = s.makefile("rb")
+                s.sendall(bytes.fromhex("050100"))
+                if f.read(2) != bytes.fromhex("0500"):
+                    continue
+                s.sendall(bytes.fromhex("05030001000000000000"))
+                if f.read(2) == bytes.fromhex("0500"):
+                    return port
+        except OSError:
+            pass
+    raise SetupError("请先连接支持 UDP ASSOCIATE 的本地 SOCKS5 代理，再打开 NekoIMS。")
+
+
+def reader():
+    for sock in (
+        Path("/run/pcscd/pcscd.comm"),
+        runtime_dir / "estkme-reader/pcscd.comm",
+        runtime_dir / "nekoims-reader/pcscd.comm",
+    ):
+        if sock.is_socket():
+            return sock
+    checked(
+        [
+            "systemd-run",
+            "--user",
+            "--quiet",
+            "--collect",
+            "--unit=nekoims-pcsc",
+            "--description=NekoIMS PC/SC smart card reader",
+            "--socket-property=ListenStream=" + str(sock),
+            "--socket-property=DirectoryMode=0700",
+            "--socket-property=SocketMode=0600",
+            "--socket-property=RemoveOnStop=yes",
+            f"--property=TemporaryFileSystem=/run:mode=0755 /run/pcscd:mode=0700,uid={os.getuid()},gid={os.getgid()}",
+            "--property=BindReadOnlyPaths=/run/udev",
+            "--setenv=PCSCLITE_HP_DROPDIR=@ccid@/pcsc/drivers",
+            "--",
+            "@pcsclite@/bin/pcscd",
+            "--foreground",
+            "--auto-exit",
+            "--config",
+            "/var/empty",
+        ]
+    )
+    return sock
+
+
+def prepare_sim(port, pcsc):
+    env = dict(
+        os.environ,
+        PCSCLITE_CSOCK_NAME=str(pcsc),
+        PYTHONPATH="@nekoims@/share/nekoims/tools",
+    )
+    result = subprocess.run(
+        [cardpy, str(pkg / "configure-sim.py"), str(port)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode:
+        raise SetupError(result.stderr.strip() or "无法读取当前 SIM 配置。")
+    network = json.loads(result.stdout)
+    (state / "network.json").write_text(json.dumps(network))
+    line = json.loads((state / "line.json").read_text())
+    if not line.get("msisdn") and (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        checked(["@python@", str(pkg / "enter-number.py")])
+    return network
+
+
+def host_interface(address):
+    family = "-6" if ":" in address else "-4"
+    routes = subprocess.run(
+        ["ip", "-j", family, "route", "get", address], capture_output=True, text=True
+    )
+    if not routes.returncode:
+        for route in json.loads(routes.stdout):
+            if route.get("dev"):
+                return route["dev"]
+    # An IPv4-only host can still use an IPv6 ePDG through its local SOCKS relay.
+    for fallback in ("-4", "-6"):
+        rows = checked(
+            ["ip", "-j", fallback, "route", "show", "default"],
+            capture_output=True,
+            text=True,
+        )
+        for route in json.loads(rows.stdout):
+            if route.get("dev"):
+                return route["dev"]
+    raise SetupError("找不到承载本地代理的网络接口。")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="NekoIMS Wi-Fi 短信和通话")
+    parser.add_argument("--status", action="store_true", help="显示当前 IMS 注册状态")
+    parser.add_argument("--phone", action="store_true", help="打开通话窗口")
+    parser.add_argument(
+        "--reconnect", action="store_true", help="重新读取当前 SIM 并连接其运营商"
+    )
+    args = parser.parse_args()
+    if args.status:
+        print("已注册" if registered() else "未注册")
+        return
+    if not args.phone:
+        state.mkdir(mode=0o700, exist_ok=True)
+        open_window(False)
+    if args.reconnect or not registered():
+        connect(args.reconnect)
+    if args.phone:
+        open_window(True)
+
+
+def connect(force):
+    state.mkdir(mode=0o700, exist_ok=True)
+    with (state / "start.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not force and registered():
+            return
+        (state / "tunnel").mkdir(mode=0o700, exist_ok=True)
+        port = socks_port()
+        fifo = state / "commands"
+        if not fifo.exists():
+            os.mkfifo(fifo, 0o600)
+        pcsc = reader()
+        if force:
+            subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "stop",
+                    "nekoims-line.service",
+                    "nekoims-sms.service",
+                    "nekoims-tunnel.service",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        network = prepare_sim(port, pcsc)
+        for name, value in (
+            ("pcsc.socket", str(pcsc)),
+            ("proxy.port", str(port)),
+            ("plmn", network["plmn"]),
+            ("reader", str(network["reader"])),
+        ):
+            (state / name).write_text(value + "\n")
+        for dest in network["addresses"]:
+            (state / "gateway").write_text(dest + "\n")
+            (state / "iface").write_text(host_interface(dest) + "\n")
+            result = subprocess.run(
+                [str(pkg / "reconnect")],
+                cwd=state,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if not result.returncode:
+                break
+        else:
+            raise SetupError(
+                "无法连接运营商 ePDG。请检查线路的 Wi-Fi Calling 权限和代理的 UDP 转发。"
+            )
+        for _ in range(80):
+            if registered():
+                return
+            time.sleep(0.25)
+        raise SetupError(
+            "隧道已建立，正在等待运营商完成 IMS 注册。可在短信窗口查看状态。"
+        )
+
+
+try:
+    main()
+except (OSError, ValueError, subprocess.SubprocessError, SetupError) as exc:
+    msg = (
+        str(exc)
+        if isinstance(exc, SetupError)
+        else "本机短信服务未能启动，请检查读卡器和本地 SOCKS5 代理。"
+    )
+    print(msg, file=sys.stderr)
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        subprocess.run(
+            [zenity, "--error", "--title=NekoIMS 短信和通话", "--text=" + msg]
+        )
+    sys.exit(1)
